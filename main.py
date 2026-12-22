@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Cross-sectional momentum + volatility scaling (bars-replay/v1).
+"""Mean-reversion dip-buying inside a trend filter (bars-replay/v1).
 
-72 scored hourly bars, 7 correlated long-only assets, ~15bps round-trip
-friction plus pool impact. Design: (1) open ~90% invested in a liquidity
-basket so a strong tape is not missed vs 100%-invested buy-and-hold;
-(2) every 6 bars rank symbols by 6/12/24h log momentum per unit of hourly
-volatility, hold the top 4 with inverse-vol weights and per-symbol caps
-below the 25% harness cap (memes capped lower: shallower pools);
-(3) gross exposure follows market breadth/median momentum (cash is how a
-long-only bot beats buy-and-hold in a falling window), trimmed fast,
-restored slowly; (4) wide rebalance bands, cooldowns and a vol-scaled
-trailing stop keep turnover affordable. Deterministic, stdlib only.
+Hourly crypto moves overextend and snap back, but catching knives in a
+broad decline is how long-only bots die. So: a defensive core basket of
+majors (SOL/JITOSOL/WETH) is always partly held so an up-tape is not
+missed vs buy-and-hold; extra weight is only added when a symbol is
+stretched below its 24h EMA (z-score in units of hourly vol) AND the
+market trend filter is not broken (median 24h momentum / breadth).
+Stretched-above-EMA names are trimmed. Gross exposure scales with the
+trend regime (35% in a broad decline to ~96% in a broad advance), with
+per-symbol caps below the 25% harness cap, wide bands and cooldowns to
+keep the ~15bps+impact round-trip cost from eating the reversion edge.
+Deterministic, stdlib only, no network.
 """
 import math
 import os
@@ -19,12 +20,12 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars  # noqa: E402
 
-CAP = {"SOL": 0.235, "JITOSOL": 0.235, "WETH": 0.235, "RAY": 0.17,
-       "FARTCOIN": 0.13, "POPCAT": 0.13, "WIF": 0.13}
-OPENING = {"SOL": 0.22, "WETH": 0.20, "JITOSOL": 0.18, "RAY": 0.10,
-           "FARTCOIN": 0.07, "POPCAT": 0.07, "WIF": 0.07}
+CAP = {"SOL": 0.235, "JITOSOL": 0.22, "WETH": 0.235, "RAY": 0.15,
+       "FARTCOIN": 0.11, "POPCAT": 0.11, "WIF": 0.11}
+CORE = {"SOL": 0.20, "WETH": 0.18, "JITOSOL": 0.16, "RAY": 0.07,
+        "FARTCOIN": 0.04, "POPCAT": 0.04, "WIF": 0.04}
 SLIP_BPS = 600
-MIN_TRADE = 80.0
+MIN_TRADE = 70.0
 
 
 def clamp(x, lo, hi):
@@ -41,10 +42,8 @@ class Bot:
     def __init__(self):
         self.symbols = []
         self.closes = {}
-        self.peak = {}
         self.last_trade = {}
-        self.gross_smooth = None
-        self.peak_equity = 0.0
+        self.entry_px = {}
         self.fills = 0
         self.orders_sent = 0
 
@@ -53,12 +52,9 @@ class Bot:
         self.closes = {s: [] for s in self.symbols}
         self.last_trade = {s: -100 for s in self.symbols}
 
-    # -- features ------------------------------------------------------
     def ret(self, sym, h):
         c = self.closes[sym]
-        if len(c) <= h:
-            return 0.0
-        return math.log(c[-1] / c[-1 - h])
+        return math.log(c[-1] / c[-1 - h]) if len(c) > h else 0.0
 
     def vol(self, sym, h=24):
         c = self.closes[sym][-(h + 1):]
@@ -68,6 +64,23 @@ class Bot:
         m = sum(rs) / len(rs)
         return max(0.0015, math.sqrt(sum((r - m) ** 2 for r in rs) / len(rs)))
 
+    def ema(self, sym, span=24):
+        c = self.closes[sym]
+        if not c:
+            return 0.0
+        k = 2.0 / (span + 1)
+        e = c[0]
+        for p in c[1:]:
+            e += k * (p - e)
+        return e
+
+    def zscore(self, sym):
+        """Stretch vs 24h EMA, in hourly-vol units (negative = oversold)."""
+        c = self.closes[sym]
+        if len(c) < 8:
+            return 0.0
+        return math.log(c[-1] / self.ema(sym)) / (self.vol(sym) * math.sqrt(6))
+
     def pos_usd(self, state, sym):
         h = state.positions.get(sym)
         return state.value(sym, h.qty) / 1e6 if h else 0.0
@@ -75,38 +88,33 @@ class Bot:
     def targets(self, state):
         n = min(len(self.closes[s]) for s in self.symbols)
         if n < 13:
-            return dict(OPENING)
-        mom12 = {s: self.ret(s, 12) for s in self.symbols}
-        breadth = sum(1 for v in mom12.values() if v > 0) / len(mom12)
-        med = median(list(mom12.values()))
-        gross = clamp(0.55 + 0.75 * (breadth - 0.5) + 3.0 * med, 0.18, 0.97)
-        # drawdown brake: equity >4% under its peak halves new risk-taking
-        self.peak_equity = max(self.peak_equity, state.equity / 1e6)
-        if self.peak_equity > 0:
-            dd = 1.0 - (state.equity / 1e6) / self.peak_equity
-            if dd > 0.04:
-                gross *= clamp(1.0 - 6.0 * (dd - 0.04), 0.45, 1.0)
-        if self.gross_smooth is None:
-            self.gross_smooth = gross
-        else:  # cut fast, restore slowly
-            rate = 0.55 if gross < self.gross_smooth else 0.25
-            self.gross_smooth += rate * (gross - self.gross_smooth)
-        gross = self.gross_smooth
-        score = {}
-        for s in self.symbols:
-            held_bonus = 0.15 if s in state.positions else 0.0
-            score[s] = (0.5 * self.ret(s, 6) + self.ret(s, 12)
-                        + 0.7 * self.ret(s, 24)) / (self.vol(s) * math.sqrt(12)) + held_bonus
-        ranked = sorted(self.symbols, key=lambda s: -score[s])
-        top = [s for s in ranked[:4] if score[s] > -0.6] or ranked[:2]
-        raw = {s: 1.0 / self.vol(s) for s in top}
-        tot = sum(raw.values())
+            return dict(CORE)
+        mom24 = {s: self.ret(s, 24) for s in self.symbols}
+        breadth = sum(1 for v in mom24.values() if v > 0) / len(mom24)
+        med = median(list(mom24.values()))
+        # dev backtest showed dip-buying into a broad decline was the main
+        # leak: require a genuinely intact trend for dip bonuses and let
+        # gross fall further when breadth/median momentum are weak
+        trend_ok = med > -0.015 and breadth >= 0.43
+        gross = clamp(0.52 + 0.80 * (breadth - 0.5) + 2.6 * med, 0.22, 0.96)
         out = {}
-        for s in top:
-            out[s] = min(CAP.get(s, 0.15), gross * raw[s] / tot)
+        for s in self.symbols:
+            z = self.zscore(s)
+            base = CORE.get(s, 0.04)
+            # dip bonus only with the trend filter intact; trim stretch up
+            if trend_ok and z < -0.8:
+                base += min(0.10, 0.045 * (-z - 0.8))
+            elif z > 1.2:
+                base *= max(0.25, 1.0 - 0.35 * (z - 1.2))
+            if mom24[s] < -0.10:  # idiosyncratic collapse: step aside
+                base *= 0.3
+            out[s] = min(CAP.get(s, 0.12), base)
+        tot = sum(out.values())
+        if tot > 0:
+            scale = gross / tot
+            out = {s: min(CAP.get(s, 0.12), w * scale) for s, w in out.items()}
         return out
 
-    # -- trading -------------------------------------------------------
     def on_batch(self, state, batch):
         for bar in batch["bars"]:
             sym = bar["symbol"]
@@ -121,18 +129,13 @@ class Bot:
         equity = state.equity / 1e6
         if equity <= 0:
             return []
-        # trailing-stop exits any bar
+        # hard stop: a dip that keeps falling 8% from entry is not reversion
         exits = {}
         for sym in list(state.positions):
             c = self.closes[sym]
-            if not c:
-                continue
-            self.peak[sym] = max(self.peak.get(sym, c[-1]), c[-1])
-            stop = max(0.05, 5.5 * self.vol(sym))
-            if c[-1] < self.peak[sym] * (1 - stop) and self.ret(sym, 12) < 0:
+            if c and sym in self.entry_px and c[-1] < self.entry_px[sym] * 0.92:
                 exits[sym] = 0.0
-        scheduled = seq == 0 or seq % 6 == 0
-        # trade-count guardrail insurance late in the window
+        scheduled = seq == 0 or seq % 4 == 0
         if seq >= 42 and self.fills + self.orders_sent < 12:
             scheduled = True
         if not scheduled and not exits:
@@ -140,15 +143,14 @@ class Bot:
         tgt = self.targets(state) if scheduled else {}
         for sym in exits:
             tgt[sym] = 0.0
-            self.peak.pop(sym, None)
+            self.entry_px.pop(sym, None)
         orders, cash = [], state.cash / 1e6
-        # sells first (their proceeds cannot fund buys in this reply)
         for sym in self.symbols:
             cur = self.pos_usd(state, sym)
             want = tgt.get(sym, 0.0) * equity
-            if cur - want < max(MIN_TRADE, 0.04 * equity, 0.45 * want) and sym not in exits:
+            if sym not in exits and cur - want < max(MIN_TRADE, 0.035 * equity, 0.4 * want):
                 continue
-            if sym not in exits and seq - self.last_trade[sym] < 8 and cur - want < 0.10 * equity:
+            if sym not in exits and seq - self.last_trade[sym] < 6 and cur - want < 0.09 * equity:
                 continue
             h = state.positions.get(sym)
             if not h or cur <= 0:
@@ -164,9 +166,9 @@ class Bot:
             cur = self.pos_usd(state, sym)
             want = tgt.get(sym, 0.0) * equity
             need = want - cur
-            if need < max(MIN_TRADE, 0.04 * equity, 0.45 * want):
+            if need < max(MIN_TRADE, 0.035 * equity, 0.4 * want):
                 continue
-            if seq - self.last_trade[sym] < 8 and seq > 0:
+            if seq - self.last_trade[sym] < 6 and seq > 0:
                 continue
             spend = min(need, cash * 0.995, state.weight_room(sym) / 1e6)
             if spend < MIN_TRADE:
@@ -176,6 +178,8 @@ class Bot:
                            "max_slippage_bps": SLIP_BPS})
             cash -= spend
             self.last_trade[sym] = seq
+            if self.closes[sym]:
+                self.entry_px[sym] = self.closes[sym][-1]
         self.orders_sent += len(orders[:16])
         return orders[:16]
 
