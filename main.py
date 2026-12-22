@@ -1,9 +1,9 @@
-# egg22 soy-lace crisp edges jammy yolk sunrise skillet
+# plant22 annual review low-maintenance myth guilt watering
 import os
 TEXT = (
-    "Fry one egg, splash soy around its edges, and let the whites "
-    "sizzle into salty caramel lace, yolk still molten-gold; "
-    "slide onto hot toast and let the yolk be the sauce."
+    "Performance review: watered monthly, praised daily, rotated only out of guilt, "
+    "and promoted to the sunny window only for guest photos - yet I am the one "
+    "labelled low-maintenance."
 )
 os.makedirs("/output", exist_ok=True)
 open("/output/entry.txt", "w").write(TEXT)
